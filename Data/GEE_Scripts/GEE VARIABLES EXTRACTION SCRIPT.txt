@@ -1,0 +1,125 @@
+// ==========================================
+// THESIS MODEL EXTRACTION SCRIPT (2000-2025)
+// Study Area: Nigerian Lake Chad Basin
+// ==========================================
+
+var studyArea = ee.FeatureCollection("projects/jasmine-475303/assets/LAKECHAD").geometry();
+
+// 1. Fixed 1km x 1km Fishnet Grid
+var latLonImage = ee.Image.pixelCoordinates('EPSG:4326')
+  .multiply(10000)
+  .toInt()
+  .clip(studyArea);
+
+var grid = latLonImage.reproject({crs: 'EPSG:4326', scale: 1000}).reduceToVectors({
+  geometry: studyArea,
+  scale: 1000,
+  geometryType: 'polygon',
+  eightConnected: false,
+  labelProperty: 'cell_id',
+  reducer: ee.Reducer.first()
+});
+
+print('Total 1km Grid Cells Generated:', grid.size());
+
+// 2. Extract Static Terrain Layers (DEM, Slope) once
+var dem = ee.Image('USGS/SRTMGL1_003').clip(studyArea);
+var slope = ee.Terrain.slope(dem).rename('slope');
+var elevation = dem.rename('elevation');
+
+var staticComposite = elevation.addBands(slope);
+var gridWithStatics = staticComposite.reduceRegions({
+  collection: grid,
+  reducer: ee.Reducer.mean(),
+  scale: 1000
+});
+
+// 3. Helper function to map any year to the nearest available GHSL epoch
+var getGHSLYear = function(y) {
+  if (y <= 2002) return 2000;
+  if (y <= 2007) return 2005;
+  if (y <= 2012) return 2010;
+  if (y <= 2017) return 2015;
+  if (y <= 2022) return 2020;
+  return 2025;
+};
+
+// 4. Temporal Loop: 2000 to 2025 (Year-by-Year Export Tasks)
+var startYear = 2000;
+var endYear = 2025;
+
+for (var year = startYear; year <= endYear; year++) {
+  var startDate = ee.Date.fromYMD(year, 1, 1);
+  var endDate = ee.Date.fromYMD(year, 12, 31);
+  
+  // A. Precipitation (CHIRPS)
+  var precip = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+    .filterDate(startDate, endDate)
+    .sum()
+    .clip(studyArea)
+    .rename('precipitation');
+    
+  // B. Temperature (ERA5-Land)
+  var temp = ee.ImageCollection('ECMWF/ERA5_LAND/MONTHLY')
+    .filterDate(startDate, endDate)
+    .select('temperature_2m')
+    .mean()
+    .subtract(273.15) // Kelvin to Celsius
+    .clip(studyArea)
+    .rename('temperature');
+
+  // C. MODIS Vegetation (NDVI) & Moisture (NDMI)
+  var modisCol = ee.ImageCollection('MODIS/061/MOD13Q1')
+    .filterDate(startDate, endDate);
+    
+  var ndvi = modisCol.select('NDVI').mean().multiply(0.0001).clip(studyArea).rename('ndvi');
+  
+  var modisBands = ee.ImageCollection('MODIS/061/MOD09A1')
+    .filterDate(startDate, endDate)
+    .map(function(img) {
+      return img.normalizedDifference(['sur_refl_b02', 'sur_refl_b06']).rename('ndmi');
+    }).mean().clip(studyArea);
+
+  // D. GHSL Population Count (Snapped to nearest available 5-year epoch)
+  var ghslYear = getGHSLYear(year);
+  var population = ee.Image('JRC/GHSL/P2023A/GHS_POP/' + ghslYear)
+    .unmask(0)
+    .clip(studyArea)
+    .rename('population_count');
+
+  // Combine all annual bands
+  var annualComposite = precip
+    .addBands(temp)
+    .addBands(ndvi)
+    .addBands(modisBands)
+    .addBands(population);
+
+  // Zonal Reduction with error margin
+  var extractedData = annualComposite.reduceRegions({
+    collection: gridWithStatics,
+    reducer: ee.Reducer.mean(),
+    scale: 1000
+  }).map(function(feature) {
+    var centroid = feature.geometry().centroid(1).coordinates();
+    return feature.set({
+      'year': year,
+      'longitude': centroid.get(0),
+      'latitude': centroid.get(1)
+    });
+  });
+
+  // Export Task to Google Drive
+  Export.table.toDrive({
+    collection: extractedData,
+    description: 'LakeChad_1km_Model_' + year,
+    folder: 'LakeChad_Thesis_Data',
+    fileFormat: 'CSV',
+    selectors: [
+      'cell_id', 'longitude', 'latitude', 'year', 
+      'precipitation', 'temperature', 'ndvi', 'ndmi', 
+      'population_count', 'elevation', 'slope'
+    ]
+  });
+}
+
+print('All 26 export tasks (2000-2025) with GHSL epoch matching successfully registered.');
