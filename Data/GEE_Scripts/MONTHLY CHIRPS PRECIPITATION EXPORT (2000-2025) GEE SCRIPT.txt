@@ -1,0 +1,85 @@
+// ==========================================
+// MONTHLY CHIRPS V3 PENTAD PRECIPITATION EXPORT (2000-2025)
+// Dataset: UCSB-CHC/CHIRPS/V3/PENTAD (band: precipitation)
+// ==========================================
+
+var studyArea = ee.FeatureCollection("projects/jasmine-475303/assets/LAKECHAD").geometry();
+var chirpsPentad = ee.ImageCollection('UCSB-CHC/CHIRPS/V3/PENTAD').select('precipitation');
+
+// Use CHIRPS native projection/scale (~5566m), or set to 1000 if strictly required
+var targetProj = chirpsPentad.first().projection();
+var exportScale = targetProj.nominalScale(); // ~5566m
+
+// Create unique cell_id by combining integer lon and lat indices
+var coordsImg = ee.Image.pixelCoordinates(targetProj).toInt64();
+var uniqueIdImg = coordsImg.select('x').multiply(1e7).add(coordsImg.select('y')).rename('cell_id');
+
+// Extract cell centroids as points (much faster & lighter than polygons)
+var grid = uniqueIdImg.reduceToVectors({
+  geometry: studyArea,
+  crs: targetProj,
+  scale: exportScale,
+  geometryType: 'centroid',
+  labelProperty: 'cell_id',
+  maxPixels: 1e10
+}).map(function(feat) {
+  var coords = feat.geometry().coordinates();
+  return feat.set({
+    'longitude': coords.get(0),
+    'latitude': coords.get(1)
+  });
+});
+
+var months = ee.List.sequence(1, 12);
+var meanPrecipReducer = ee.Reducer.mean().setOutputs(['precip_monthly']);
+
+var buildMonthlyCollection = function(startYr, endYr) {
+  var years = ee.List.sequence(startYr, endYr);
+
+  var fcList = years.map(function(y) {
+    y = ee.Number(y);
+    return months.map(function(m) {
+      m = ee.Number(m);
+      var start = ee.Date.fromYMD(y, m, 1);
+      var end = start.advance(1, 'month');
+
+      var monthlyPrecip = chirpsPentad
+        .filterDate(start, end)
+        .sum()
+        .rename('precip_monthly');
+
+      var ymString = start.format('YYYY-MM');
+
+      return monthlyPrecip.reduceRegions({
+        collection: grid,
+        reducer: meanPrecipReducer,
+        scale: exportScale
+      }).map(function(feat) {
+        return feat.set({
+          'year': y,
+          'month': m,
+          'year_month': ymString
+        });
+      });
+    });
+  });
+
+  return ee.FeatureCollection(fcList.flatten()).flatten();
+};
+
+var exportChunk = function(startYr, endYr, label) {
+  Export.table.toDrive({
+    collection: buildMonthlyCollection(startYr, endYr),
+    description: 'LakeChad_CHIRPS_V3_Pentad_Monthly_' + label,
+    folder: 'LakeChad_Thesis_Data_2',
+    fileFormat: 'CSV',
+    selectors: ['cell_id', 'longitude', 'latitude', 'year', 'month', 'year_month', 'precip_monthly']
+  });
+};
+
+exportChunk(2000, 2005, '2000_2005');
+exportChunk(2006, 2012, '2006_2012');
+exportChunk(2013, 2019, '2013_2019');
+exportChunk(2020, 2025, '2020_2025');
+
+print('Queued 4 monthly CHIRPS V3 Pentad export tasks (2000-2025).');
