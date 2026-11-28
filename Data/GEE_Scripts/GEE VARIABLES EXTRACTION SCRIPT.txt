@@ -1,0 +1,164 @@
+// ==========================================
+// UPDATED ANNUAL MODEL EXTRACTION SCRIPT (2000-2025)
+// Study Area: Nigerian Lake Chad Basin
+// ==========================================
+
+var studyArea = ee.FeatureCollection("projects/jasmine-475303/assets/LAKECHAD").geometry();
+
+// 1. Fixed 1km Fishnet Grid Baseline with unique cell_id and centroid lon/lat
+var proj = ee.Projection('EPSG:4326').atScale(1000);
+var coordsImg = ee.Image.pixelCoordinates(proj);
+
+// Combine X and Y pixel indices into a single unique integer ID
+var uniqueId = coordsImg.select('x').add(100000).multiply(1000000)
+  .add(coordsImg.select('y').add(100000))
+  .toLong()
+  .rename('cell_id');
+
+var grid = uniqueId.clip(studyArea).reduceToVectors({
+  geometry: studyArea,
+  crs: proj,
+  scale: 1000,
+  geometryType: 'polygon',
+  eightConnected: false,
+  labelProperty: 'cell_id',
+  reducer: ee.Reducer.countEvery(),
+  maxPixels: 1e10
+}).map(function(feat) {
+  var coords = feat.geometry().centroid(1).coordinates();
+  return feat.set({
+    'longitude': coords.get(0),
+    'latitude': coords.get(1)
+  });
+});
+
+print('Total Grid Cells Generated:', grid.size());
+
+// 2. Extract Static Terrain Layers (Elevation & Slope) once
+var dem = ee.Image('USGS/SRTMGL1_003').clip(studyArea);
+var slope = ee.Terrain.slope(dem).rename('slope');
+var elevation = dem.rename('elevation');
+
+var staticComposite = elevation.addBands(slope);
+
+var gridWithStatics = staticComposite.reduceRegions({
+  collection: grid,
+  reducer: ee.Reducer.mean(),
+  scale: 1000
+});
+
+// 3. Helper function to map any year to the nearest available GHSL epoch
+var getGHSLYear = function(y) {
+  if (y <= 2002) return 2000;
+  if (y <= 2007) return 2005;
+  if (y <= 2012) return 2010;
+  if (y <= 2017) return 2015;
+  if (y <= 2022) return 2020;
+  return 2025;
+};
+
+// Cloud & Quality Masking Functions for MODIS
+var maskMod13 = function(img) {
+  var qa = img.select('SummaryQA');
+  var mask = qa.lte(1);
+  return img.select('NDVI').updateMask(mask).multiply(0.0001).rename('ndvi');
+};
+
+var maskMod09 = function(img) {
+  var qa = img.select('StateQA');
+  var cloudClear = qa.bitwiseAnd(3).eq(0);
+  var shadowClear = qa.bitwiseAnd(1 << 2).eq(0);
+  var ndmi = img.normalizedDifference(['sur_refl_b02', 'sur_refl_b06']).rename('ndmi');
+  return ndmi.updateMask(cloudClear.and(shadowClear));
+};
+
+// Input Collections
+var chirpsPentad = ee.ImageCollection('UCSB-CHC/CHIRPS/V3/PENTAD').select('precipitation');
+var era5Temp = ee.ImageCollection('ECMWF/ERA5_LAND/MONTHLY_AGGR').select('temperature_2m');
+var mod13Col = ee.ImageCollection('MODIS/061/MOD13Q1');
+var mod09Col = ee.ImageCollection('MODIS/061/MOD09A1');
+
+// 4. Temporal Loop: 2000 to 2025 (Year-by-Year Export Tasks)
+var startYear = 2000;
+var endYear = 2025;
+
+for (var year = startYear; year <= endYear; year++) {
+  var startDate = ee.Date.fromYMD(year, 1, 1);
+  var endDate = ee.Date.fromYMD(year + 1, 1, 1);
+
+  // A. Annual Precipitation (CHIRPS V3 Pentad sum in mm)
+  var precip = chirpsPentad
+    .filterDate(startDate, endDate)
+    .sum()
+    .clip(studyArea)
+    .rename('precipitation');
+
+  // B. Annual Mean Temperature (ERA5-Land K -> °C)
+  var temp = era5Temp
+    .filterDate(startDate, endDate)
+    .mean()
+    .subtract(273.15)
+    .clip(studyArea)
+    .rename('temperature');
+
+  // C. Annual Mean NDVI (Cloud-masked MODIS MOD13Q1 v061)
+  var ndvi = mod13Col
+    .filterDate(startDate, endDate)
+    .map(maskMod13)
+    .mean()
+    .clip(studyArea)
+    .rename('ndvi');
+
+  // D. Annual Mean NDMI (Cloud-masked MODIS MOD09A1 v061 Band 2 NIR & Band 6 SWIR)
+  var ndmi = mod09Col
+    .filterDate(startDate, endDate)
+    .map(maskMod09)
+    .mean()
+    .clip(studyArea)
+    .rename('ndmi');
+
+  // E. GHSL Population Count (Summed from 100m native pixels into the 1km grid projection)
+  var ghslYear = getGHSLYear(year);
+  var population = ee.Image('JRC/GHSL/P2023A/GHS_POP/' + ghslYear)
+    .unmask(0)
+    .reduceResolution({
+      reducer: ee.Reducer.sum(),
+      maxPixels: 1024
+    })
+    .reproject({crs: proj})
+    .clip(studyArea)
+    .rename('population_count');
+
+  // Combine all 5 annual bands (reduceRegions automatically names each output after its band name)
+  var annualComposite = precip
+    .addBands(temp)
+    .addBands(ndvi)
+    .addBands(ndmi)
+    .addBands(population);
+
+  // Zonal Reduction across 1km grid polygons
+  var extractedData = annualComposite.reduceRegions({
+    collection: gridWithStatics,
+    reducer: ee.Reducer.mean(),
+    scale: 1000
+  }).map(function(feature) {
+    return feature.set({
+      'year': year
+    });
+  });
+
+  // Export Task to Google Drive
+  Export.table.toDrive({
+    collection: extractedData,
+    description: 'LakeChad_1km_Model_' + year,
+    folder: 'LakeChad_Thesis_Data_6',
+    fileFormat: 'CSV',
+    selectors: [
+      'cell_id', 'longitude', 'latitude', 'year',
+      'precipitation', 'temperature', 'ndvi', 'ndmi',
+      'population_count', 'elevation', 'slope'
+    ]
+  });
+}
+
+print('All 26 annual export tasks (2000-2025) registered.');
